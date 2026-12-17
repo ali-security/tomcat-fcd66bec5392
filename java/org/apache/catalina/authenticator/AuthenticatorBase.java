@@ -22,6 +22,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import javax.security.auth.Subject;
 import javax.security.auth.callback.CallbackHandler;
@@ -101,6 +102,13 @@ public abstract class AuthenticatorBase extends ValveBase
     private static final String DATE_ONE = FastHttpDateFormat.formatDate(1);
 
     private static final AuthConfigProvider NO_PROVIDER_AVAILABLE = new NoOpAuthConfigProvider();
+
+    /*
+     * Cached state for web applications that do not have a JASPIC provider
+     * configured.
+     */
+    private static final JaspicContextState NO_JASPIC_CONTEXT_STATE =
+            new JaspicContextState(NO_PROVIDER_AVAILABLE, null);
 
     /**
      * The string manager for this package.
@@ -247,8 +255,10 @@ public abstract class AuthenticatorBase extends ValveBase
     private AllowCorsPreflight allowCorsPreflight = AllowCorsPreflight.NEVER;
 
     private volatile String jaspicAppContextID = null;
-    private volatile AuthConfigProvider jaspicProvider = null;
-    private volatile CallbackHandler jaspicCallbackHandler = null;
+    // Lock to ensure each request sees a consistent JASPIC state
+    private final ReentrantReadWriteLock jaspicLock = new ReentrantReadWriteLock();
+    // The per context (web application) state
+    private JaspicContextState jaspicContextState = null;
 
 
     // ------------------------------------------------------------- Properties
@@ -532,8 +542,10 @@ public abstract class AuthenticatorBase extends ValveBase
         // Is this request URI subject to a security constraint?
         SecurityConstraint[] constraints = realm.findSecurityConstraints(request, this.context);
 
-        AuthConfigProvider jaspicProvider = getJaspicProvider();
-        if (jaspicProvider != null) {
+        JaspicContextState jaspicContextState = getJaspicContextState();
+
+        // Will be non-null if JASPIC is configured for this context
+        if (jaspicContextState != null) {
             authRequired = true;
         }
 
@@ -580,8 +592,6 @@ public abstract class AuthenticatorBase extends ValveBase
             authRequired = true;
         }
 
-        JaspicState jaspicState = null;
-
         if ((authRequired || constraints != null) && allowCorsPreflightBypass(request)) {
             if (log.isDebugEnabled()) {
                 log.debug("CORS Preflight request bypassing authentication");
@@ -590,14 +600,23 @@ public abstract class AuthenticatorBase extends ValveBase
             return;
         }
 
+        JaspicRequestState jaspicRequestState = null;
+
         if (authRequired) {
             if (log.isDebugEnabled()) {
                 log.debug("Calling authenticate()");
             }
 
-            if (jaspicProvider != null) {
-                jaspicState = getJaspicState(jaspicProvider, request, response, hasAuthConstraint);
-                if (jaspicState == null) {
+            if (jaspicContextState != null) {
+                if (jaspicContextState.serverAuthConfig == null) {
+                    // JASPIC is configured but didn't initialise correctly
+                    response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+                    return;
+                }
+                jaspicRequestState = getJaspicRequestState(
+                        jaspicContextState.serverAuthConfig, request, response, hasAuthConstraint);
+                if (jaspicRequestState == null) {
+                    // getJaspicRequestState() sets the HTTP status code
                     return;
                 }
             }
@@ -609,9 +628,9 @@ public abstract class AuthenticatorBase extends ValveBase
              */
             String methodBeforeAuthentication = request.getMethod();
 
-            if (jaspicProvider == null && !doAuthenticate(request, response) ||
-                    jaspicProvider != null &&
-                            !authenticateJaspic(request, response, jaspicState, false)) {
+            if (jaspicContextState == null && !doAuthenticate(request, response) ||
+                    jaspicContextState != null &&
+                            !authenticateJaspic(request, response, jaspicRequestState, false)) {
                 if (log.isDebugEnabled()) {
                     log.debug("Failed authenticate() test");
                 }
@@ -669,8 +688,8 @@ public abstract class AuthenticatorBase extends ValveBase
         }
         getNext().invoke(request, response);
 
-        if (jaspicProvider != null) {
-            secureResponseJspic(request, response, jaspicState);
+        if (jaspicContextState != null) {
+            secureResponseJaspic(request, response, jaspicRequestState);
         }
     }
 
@@ -775,27 +794,34 @@ public abstract class AuthenticatorBase extends ValveBase
     public boolean authenticate(Request request, HttpServletResponse httpResponse)
             throws IOException {
 
-        AuthConfigProvider jaspicProvider = getJaspicProvider();
+        JaspicContextState jaspicContextState = getJaspicContextState();
 
-        if (jaspicProvider == null) {
+        if (jaspicContextState == null) {
             return doAuthenticate(request, httpResponse);
         } else {
             Response response = request.getResponse();
-            JaspicState jaspicState = getJaspicState(jaspicProvider, request, response, true);
-            if (jaspicState == null) {
+            if (jaspicContextState.serverAuthConfig == null) {
+                // JASPIC is configured but didn't initialise correctly
+                response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+                return false;
+            }
+            JaspicRequestState jaspicRequestState =
+                    getJaspicRequestState(jaspicContextState.serverAuthConfig, request, response, true);
+            if (jaspicRequestState == null) {
+                // getJaspicRequestState() sets the HTTP status code
                 return false;
             }
 
-            boolean result = authenticateJaspic(request, response, jaspicState, true);
+            boolean result = authenticateJaspic(request, response, jaspicRequestState, true);
 
-            secureResponseJspic(request, response, jaspicState);
+            secureResponseJaspic(request, response, jaspicRequestState);
 
             return result;
         }
     }
 
 
-    private void secureResponseJspic(Request request, Response response, JaspicState state) {
+    private void secureResponseJaspic(Request request, Response response, JaspicRequestState state) {
         try {
             state.serverAuthContext.secureResponse(state.messageInfo, null);
             request.setRequest((HttpServletRequest) state.messageInfo.getRequestMessage());
@@ -806,35 +832,21 @@ public abstract class AuthenticatorBase extends ValveBase
     }
 
 
-    private JaspicState getJaspicState(AuthConfigProvider jaspicProvider, Request request,
+    private JaspicRequestState getJaspicRequestState(ServerAuthConfig serverAuthConfig, Request request,
             Response response, boolean authMandatory) throws IOException {
-        JaspicState jaspicState = new JaspicState();
 
-        jaspicState.messageInfo =
+        MessageInfo messageInfo =
                 new MessageInfoImpl(request.getRequest(), response.getResponse(), authMandatory);
 
         try {
-            CallbackHandler callbackHandler = getCallbackHandler();
-            ServerAuthConfig serverAuthConfig = jaspicProvider.getServerAuthConfig(
-                    "HttpServlet", jaspicAppContextID, callbackHandler);
-            String authContextID = serverAuthConfig.getAuthContextID(jaspicState.messageInfo);
-            jaspicState.serverAuthContext = serverAuthConfig.getAuthContext(authContextID, null, null);
+            String authContextID = serverAuthConfig.getAuthContextID(messageInfo);
+            ServerAuthContext serverAuthContext = serverAuthConfig.getAuthContext(authContextID, null, null);
+            return new JaspicRequestState(messageInfo, serverAuthContext);
         } catch (AuthException e) {
             log.warn(sm.getString("authenticator.jaspicServerAuthContextFail"), e);
             response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
             return null;
         }
-
-        return jaspicState;
-    }
-
-
-    private CallbackHandler getCallbackHandler() {
-        CallbackHandler handler = jaspicCallbackHandler;
-        if (handler == null) {
-            handler = createCallbackHandler();
-        }
-        return handler;
     }
 
 
@@ -862,7 +874,6 @@ public abstract class AuthenticatorBase extends ValveBase
             ((Contained) callbackHandler).setContainer(getContainer());
         }
 
-        jaspicCallbackHandler = callbackHandler;
         return callbackHandler;
     }
 
@@ -921,7 +932,7 @@ public abstract class AuthenticatorBase extends ValveBase
     }
 
 
-    private boolean authenticateJaspic(Request request, Response response, JaspicState state,
+    private boolean authenticateJaspic(Request request, Response response, JaspicRequestState state,
             boolean requirePrincipal) {
 
         boolean cachedAuth = checkForCachedAuthentication(request, response, false);
@@ -1323,20 +1334,23 @@ public abstract class AuthenticatorBase extends ValveBase
 
     @Override
     public void logout(Request request) {
-        AuthConfigProvider provider = getJaspicProvider();
-        if (provider != null) {
+        JaspicContextState jaspicContextState = getJaspicContextState();
+        if (jaspicContextState != null) {
             MessageInfo messageInfo = new MessageInfoImpl(request, request.getResponse(), true);
             Subject client = (Subject) request.getNote(Constants.REQ_JASPIC_SUBJECT_NOTE);
             if (client != null) {
-                ServerAuthContext serverAuthContext;
-                try {
-                    ServerAuthConfig serverAuthConfig = provider.getServerAuthConfig("HttpServlet",
-                            jaspicAppContextID, getCallbackHandler());
-                    String authContextID = serverAuthConfig.getAuthContextID(messageInfo);
-                    serverAuthContext = serverAuthConfig.getAuthContext(authContextID, null, null);
-                    serverAuthContext.cleanSubject(messageInfo, client);
-                } catch (AuthException e) {
-                    log.debug(sm.getString("authenticator.jaspicCleanSubjectFail"), e);
+                ServerAuthConfig serverAuthConfig = jaspicContextState.serverAuthConfig;
+                if (serverAuthConfig == null) {
+                    log.debug(sm.getString("authenticator.jaspicCleanSubjectFail"));
+                } else {
+                    try {
+                        String authContextID = serverAuthConfig.getAuthContextID(messageInfo);
+                        ServerAuthContext serverAuthContext =
+                                serverAuthConfig.getAuthContext(authContextID, null, null);
+                        serverAuthContext.cleanSubject(messageInfo, client);
+                    } catch (AuthException e) {
+                        log.debug(sm.getString("authenticator.jaspicCleanSubjectFail"), e);
+                    }
                 }
             }
         }
@@ -1432,41 +1446,102 @@ public abstract class AuthenticatorBase extends ValveBase
     }
 
 
-    private AuthConfigProvider getJaspicProvider() {
-        AuthConfigProvider provider = jaspicProvider;
-        if (provider == null) {
-            provider = findJaspicProvider();
-        }
-        if (provider == NO_PROVIDER_AVAILABLE) {
-            return null;
-        }
-        return provider;
-    }
-
-
-    private AuthConfigProvider findJaspicProvider() {
-        AuthConfigFactory factory = AuthConfigFactory.getFactory();
-        AuthConfigProvider provider = null;
-        if (factory != null) {
-            provider = factory.getConfigProvider("HttpServlet", jaspicAppContextID, this);
-        }
-        if (provider == null) {
-            provider = NO_PROVIDER_AVAILABLE;
-        }
-        jaspicProvider = provider;
-        return provider;
-    }
-
-
     @Override
     public void notify(String layer, String appContext) {
-        findJaspicProvider();
+        jaspicLock.writeLock().lock();
+        try {
+            jaspicContextState = null;
+        } finally {
+            jaspicLock.writeLock().unlock();
+        }
     }
 
 
-    private static class JaspicState {
-        public MessageInfo messageInfo = null;
-        public ServerAuthContext serverAuthContext = null;
+    private JaspicContextState getJaspicContextState() {
+        jaspicLock.readLock().lock();
+        try {
+            if (jaspicContextState != null) {
+                // A previous result has been cached. Use it.
+                if (jaspicContextState == NO_JASPIC_CONTEXT_STATE) {
+                    // No JASPIC provider so return null
+                    return null;
+                }
+                if (jaspicContextState.serverAuthConfig != null) {
+                    return jaspicContextState;
+                }
+            }
+        } finally {
+            jaspicLock.readLock().unlock();
+        }
+
+        jaspicLock.writeLock().lock();
+        try {
+            if (jaspicContextState == null) {
+                AuthConfigFactory factory = AuthConfigFactory.getFactory();
+                AuthConfigProvider authConfigProvider = null;
+                if (factory != null) {
+                    authConfigProvider = factory.getConfigProvider("HttpServlet", jaspicAppContextID, this);
+                }
+                if (authConfigProvider == null) {
+                    jaspicContextState = NO_JASPIC_CONTEXT_STATE;
+                } else {
+                    jaspicContextState = new JaspicContextState(
+                            authConfigProvider, createServerAuthConfig(authConfigProvider));
+                }
+            } else if (jaspicContextState != NO_JASPIC_CONTEXT_STATE &&
+                    jaspicContextState.serverAuthConfig == null) {
+                // A previous attempt to create the ServerAuthConfig failed. Try again.
+                jaspicContextState = new JaspicContextState(jaspicContextState.authConfigProvider,
+                        createServerAuthConfig(jaspicContextState.authConfigProvider));
+            }
+
+            if (jaspicContextState == NO_JASPIC_CONTEXT_STATE) {
+                // No JASPIC provider so return null
+                return null;
+            }
+            return jaspicContextState;
+        } finally {
+            jaspicLock.writeLock().unlock();
+        }
+    }
+
+
+    private ServerAuthConfig createServerAuthConfig(AuthConfigProvider authConfigProvider) {
+        CallbackHandler callbackHandler = createCallbackHandler();
+        try {
+            return authConfigProvider.getServerAuthConfig("HttpServlet", jaspicAppContextID, callbackHandler);
+        } catch (AuthException e) {
+            log.warn(sm.getString("authenticator.jaspicServerAuthContextFail"), e);
+        }
+        return null;
+    }
+
+
+    /**
+     * Holds the per context (web application) state for JASPIC.
+     */
+    private static class JaspicContextState {
+        private final AuthConfigProvider authConfigProvider;
+        private final ServerAuthConfig serverAuthConfig;
+
+        JaspicContextState(AuthConfigProvider authConfigProvider, ServerAuthConfig serverAuthConfig) {
+            this.authConfigProvider = authConfigProvider;
+            this.serverAuthConfig = serverAuthConfig;
+        }
+    }
+
+
+    /**
+     * Holds the state for a JASPIC authentication interaction.
+     */
+    private static class JaspicRequestState {
+        private final MessageInfo messageInfo;
+        private final ServerAuthContext serverAuthContext;
+
+        JaspicRequestState(MessageInfo messageInfo, ServerAuthContext serverAuthContext) {
+            this.messageInfo = messageInfo;
+            this.serverAuthContext = serverAuthContext;
+        }
     }
 
 
