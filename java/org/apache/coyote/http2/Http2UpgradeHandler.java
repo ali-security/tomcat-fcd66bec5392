@@ -2049,6 +2049,7 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
             // priority tree.
             if (current instanceof Stream) {
                 streams.put(original.getIdentifier(), replacement);
+                getHpackDecoder().compareAndSetHeaderEmitter((Stream) current, HEADER_SINK);
                 original.replaceStream(replacement);
             }
         }
