@@ -17,6 +17,7 @@
 package org.apache.catalina.connector;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -24,6 +25,7 @@ import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
@@ -33,6 +35,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 
+import javax.servlet.MultipartConfigElement;
 import javax.servlet.ServletException;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
@@ -43,6 +46,7 @@ import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.Wrapper;
 import org.apache.catalina.authenticator.BasicAuthenticator;
 import org.apache.catalina.filters.FailedRequestFilter;
 import org.apache.catalina.startup.SimpleHttpClient;
@@ -976,6 +980,91 @@ public class TestRequest extends TomcatBaseTest {
                 throws ServletException, IOException {
             // Container will handle any errors
             req.getReader();
+        }
+    }
+
+
+    /*
+     * Temporary files created for uploaded parts must be removed as soon as
+     * the multi-part processing fails rather than being left on disk until GC.
+     */
+    @Test
+    public void testMultipartTempFilesDeletedOnFailure() throws Exception {
+        File uploadDir = new File(getTemporaryDirectory(), "upload-cleanup");
+        Assert.assertTrue(uploadDir.mkdirs() || uploadDir.isDirectory());
+        addDeleteOnTearDown(uploadDir);
+
+        Tomcat tomcat = getTomcatInstance();
+        // Small enough for the non-file part to exceed it
+        tomcat.getConnector().setMaxPostSize(64);
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+        Wrapper w = Tomcat.addServlet(ctx, "upload", new MultipartFailureServlet(uploadDir));
+        // A threshold of zero writes every part to a temporary file
+        w.setMultipartConfigElement(
+                new MultipartConfigElement(uploadDir.getAbsolutePath(), -1, -1, 0));
+        ctx.addServletMappingDecoded("/", "upload");
+
+        tomcat.start();
+
+        String boundary = "--------multipartcleanup";
+        StringBuilder sb = new StringBuilder();
+        sb.append("--").append(boundary).append("\r\n");
+        sb.append("Content-Disposition: form-data; name=\"file\"; filename=\"test.txt\"\r\n");
+        sb.append("Content-Type: application/octet-stream\r\n");
+        sb.append("\r\n");
+        for (int i = 0; i < 1024; i++) {
+            sb.append('a');
+        }
+        sb.append("\r\n");
+        sb.append("--").append(boundary).append("\r\n");
+        sb.append("Content-Disposition: form-data; name=\"field\"\r\n");
+        sb.append("\r\n");
+        for (int i = 0; i < 1024; i++) {
+            sb.append('b');
+        }
+        sb.append("\r\n");
+        sb.append("--").append(boundary).append("--\r\n");
+
+        Map<String,List<String>> reqHeaders = new HashMap<>();
+        reqHeaders.put("Content-Type",
+                Arrays.asList(new String[] {"multipart/form-data; boundary=" + boundary}));
+
+        ByteChunk bc = new ByteChunk();
+        int rc = postUrl(sb.toString().getBytes(StandardCharsets.ISO_8859_1),
+                "http://localhost:" + getPort() + "/", bc, reqHeaders, null);
+
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+        // Parsing must have failed and no temporary files may remain
+        Assert.assertEquals("FAILED-0", bc.toString());
+    }
+
+
+    private static class MultipartFailureServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private final File uploadDir;
+
+        MultipartFailureServlet(File uploadDir) {
+            this.uploadDir = uploadDir;
+        }
+
+        @Override
+        protected void doPost(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            String result;
+            try {
+                req.getParts();
+                result = "PARSED";
+            } catch (IllegalStateException ise) {
+                result = "FAILED";
+            }
+            String[] remaining = uploadDir.list();
+            resp.setContentType("text/plain");
+            resp.setCharacterEncoding("UTF-8");
+            resp.getWriter().print(result + "-" + (remaining == null ? -1 : remaining.length));
         }
     }
 }
