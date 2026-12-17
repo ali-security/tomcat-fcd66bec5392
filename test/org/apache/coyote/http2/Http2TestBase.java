@@ -127,6 +127,11 @@ public abstract class Http2TestBase extends TomcatBaseTest {
 
 
     protected void validateHttp2InitialResponse() throws Exception {
+        validateHttp2InitialResponse(200);
+    }
+
+
+    protected void validateHttp2InitialResponse(long maxConcurrentStreams) throws Exception {
         // - 101 response acts as acknowledgement of the HTTP2-Settings header
         // Need to read 5 frames
         // - settings (server settings - must be first)
@@ -140,7 +145,7 @@ public abstract class Http2TestBase extends TomcatBaseTest {
         parser.readFrame();
         parser.readFrame();
 
-        Assert.assertEquals("0-Settings-[3]-[200]\n" +
+        Assert.assertEquals("0-Settings-[3]-[" + maxConcurrentStreams + "]\n" +
                 "0-Settings-End\n" +
                 "0-Settings-Ack\n" +
                 "0-Ping-[0,0,0,0,0,0,0,1]\n" +
@@ -579,7 +584,7 @@ public abstract class Http2TestBase extends TomcatBaseTest {
     protected void enableHttp2(long maxConcurrentStreams, boolean tls) {
         Tomcat tomcat = getTomcatInstance();
         Connector connector = tomcat.getConnector();
-        http2Protocol = new UpgradableHttp2Protocol();
+        http2Protocol = createHttp2Protocol();
         // Short timeouts for now. May need to increase these for CI systems.
         http2Protocol.setReadTimeout(10000);
         http2Protocol.setWriteTimeout(10000);
@@ -594,7 +599,11 @@ public abstract class Http2TestBase extends TomcatBaseTest {
         }
     }
 
-    private static class UpgradableHttp2Protocol extends Http2Protocol {
+    protected Http2Protocol createHttp2Protocol() {
+        return new UpgradableHttp2Protocol();
+    }
+
+    protected static class UpgradableHttp2Protocol extends Http2Protocol {
         @Override
         public String getHttpUpgradeName(boolean isSSLEnabled) {
             return "h2c";
