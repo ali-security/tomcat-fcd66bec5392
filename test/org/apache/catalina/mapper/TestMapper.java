@@ -307,6 +307,34 @@ public class TestMapper extends LoggingBaseTest {
     }
 
     @Test
+    public void testMapAbsoluteHostName() throws Exception {
+        // An absolute host name (trailing period) must be mapped to the same
+        // host as the equivalent relative host name, consistent with the SNI
+        // check, rather than to the default host
+        MappingData mappingData = new MappingData();
+        MessageBytes host = MessageBytes.newInstance();
+        host.setString("iowejoiejfoiew.");
+        MessageBytes uri = MessageBytes.newInstance();
+        uri.setString("/foo/bar/blah/bobou/foo");
+        uri.toChars();
+        uri.getCharChunk().setLimit(-1);
+
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah7", mappingData.host.getName());
+        Assert.assertEquals("context2", mappingData.context.getName());
+        Assert.assertEquals("wrapper5", mappingData.wrapper.getName());
+        // The host name itself must not be modified
+        Assert.assertEquals("iowejoiejfoiew.", host.getCharChunk().toString());
+
+        // Empty host name maps to the default host
+        mappingData.recycle();
+        host = MessageBytes.newInstance();
+        host.setString("");
+        mapper.map(host, uri, null, mappingData);
+        Assert.assertEquals("blah3", mappingData.host.getName());
+    }
+
+    @Test
     public void testAddRemoveContextVersion() throws Exception {
         final String hostName = "iowejoiejfoiew";
         final int iowPos = 4;
