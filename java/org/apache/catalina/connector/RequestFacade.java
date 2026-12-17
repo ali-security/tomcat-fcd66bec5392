@@ -41,6 +41,7 @@ import javax.servlet.http.HttpUpgradeHandler;
 import javax.servlet.http.Part;
 
 import org.apache.catalina.Globals;
+import org.apache.catalina.Wrapper;
 import org.apache.catalina.core.ApplicationMappingImpl;
 import org.apache.catalina.core.ApplicationPushBuilder;
 import org.apache.catalina.security.SecurityUtil;
@@ -818,6 +819,28 @@ public class RequestFacade implements HttpServletRequest {
         }
 
         return request.isUserInRole(role);
+    }
+
+
+    public Wrapper getRequestDispatcherWrapper() {
+
+        if (request == null) {
+            throw new IllegalStateException(
+                            sm.getString("requestFacade.nullRequest"));
+        }
+
+        return request.getMappingData().requestDispatcherWrapper;
+    }
+
+
+    public void setRequestDispatcherWrapper(Wrapper wrapper) {
+
+        if (request == null) {
+            throw new IllegalStateException(
+                            sm.getString("requestFacade.nullRequest"));
+        }
+
+        request.getMappingData().requestDispatcherWrapper = wrapper;
     }
 
 
