@@ -77,6 +77,33 @@ public abstract class Authenticator {
 
 
     /**
+     * Generate the authorization header value that will be sent to the server.
+     * <p>
+     * The default implementation ignores the request method and delegates to
+     * {@link #getAuthorization(String, String, String, String, String)}.
+     * Authenticators where the request method forms part of the generated
+     * value (e.g. DIGEST) must override this method.
+     *
+     * @param method                The request method
+     * @param requestUri            The request URI
+     * @param authenticateHeader    The server authentication header received
+     * @param userName              The user name
+     * @param userPassword          The user password
+     * @param userRealm             The realm for which the provided user name
+     *                                  and password are valid. {@code null} to
+     *                                  indicate all realms.
+     *
+     * @return The generated authorization header value
+     *
+     * @throws AuthenticationException When an error occurs
+     */
+    public String getAuthorization(String method, String requestUri, String authenticateHeader, String userName,
+            String userPassword, String userRealm) throws AuthenticationException {
+        return getAuthorization(requestUri, authenticateHeader, userName, userPassword, userRealm);
+    }
+
+
+    /**
      * Get the authentication method.
      *
      * @return the authentication scheme

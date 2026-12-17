@@ -38,6 +38,12 @@ public class DigestAuthenticator extends Authenticator {
     @Override
     public String getAuthorization(String requestUri, String authenticateHeader, String userName, String userPassword,
             String userRealm) throws AuthenticationException {
+        return getAuthorization("GET", requestUri, authenticateHeader, userName, userPassword, userRealm);
+    }
+
+    @Override
+    public String getAuthorization(String method, String requestUri, String authenticateHeader, String userName,
+            String userPassword, String userRealm) throws AuthenticationException {
 
         validateUsername(userName);
         validatePassword(userPassword);
@@ -74,7 +80,7 @@ public class DigestAuthenticator extends Authenticator {
         challenge.append("uri=\"" + requestUri + "\",");
 
         try {
-            challenge.append("response=\"" + calculateRequestDigest(requestUri, userName, userPassword,
+            challenge.append("response=\"" + calculateRequestDigest(method, requestUri, userName, userPassword,
                     realm, nonce, messageQop, algorithm) + "\",");
         }
 
@@ -84,7 +90,9 @@ public class DigestAuthenticator extends Authenticator {
         }
 
         challenge.append("algorithm=" + algorithm + ",");
-        challenge.append("opaque=\"" + opaque + "\",");
+        if (opaque != null) {
+            challenge.append("opaque=\"" + opaque + "\",");
+        }
 
         if (!messageQop.isEmpty()) {
             challenge.append("qop=\"" + messageQop + "\"");
@@ -96,7 +104,7 @@ public class DigestAuthenticator extends Authenticator {
 
     }
 
-    private String calculateRequestDigest(String requestUri, String userName, String password,
+    private String calculateRequestDigest(String method, String requestUri, String userName, String password,
             String realm, String nonce, String qop, String algorithm)
             throws NoSuchAlgorithmException {
 
@@ -114,7 +122,7 @@ public class DigestAuthenticator extends Authenticator {
          * digest-uri-value ":" H(entity-body) since we do not have an entity-body, A2 =
          * Method ":" digest-uri-value for auth and auth_int
          */
-        String A2 = "GET:" + requestUri;
+        String A2 = method + ":" + requestUri;
 
         preDigest.append(encodeMD5(A1));
         preDigest.append(':');
